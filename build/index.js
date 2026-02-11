@@ -1,8 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { createTsService, lineOffsetToPosition, positionToLineOffset, } from "./ts-service.js";
-import path from "node:path";
+import { createTsService } from "./ts-service.js";
+import { lineOffsetToPosition, resolveRootAndPath, toolError, toDefinitionOrRefEntry, formatDiagnostic, } from "./utils.js";
 import ts from "typescript";
 const server = new McpServer({
     name: "tsserver-mcp-server",
@@ -16,37 +16,33 @@ const fileInputSchema = {
     projectPath: z
         .string()
         .optional()
-        .describe("Project root directory; defaults to the directory of filePath if omitted"),
+        .describe("Project root (directory with node_modules/tsconfig). When set, the server reads project files from disk so imports (e.g. zod) and cross-file features work."),
 };
 function buildService(filePath, fileContent, projectPath) {
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
+    const { root, absPath } = resolveRootAndPath(filePath, projectPath);
     const files = new Map([[absPath, fileContent]]);
-    return createTsService({ projectPath: root, files });
+    return createTsService({
+        projectPath: root,
+        files,
+        allowProjectFiles: true,
+    });
 }
-function formatDiagnostic(d) {
-    const file = d.file?.fileName ?? "<unknown>";
-    const { line, offset } = d.file && d.start != null
-        ? positionToLineOffset(d.file.getFullText(), d.start)
-        : { line: 0, offset: 0 };
-    const msg = typeof d.messageText === "string"
-        ? d.messageText
-        : d.messageText.messageText;
-    return `${file}:${line}:${offset} - ${msg}`;
+/** Shared context for tools that take filePath, fileContent, line, offset, projectPath */
+function resolveRequest(filePath, fileContent, line, offset, projectPath) {
+    const { absPath } = resolveRootAndPath(filePath, projectPath);
+    const position = lineOffsetToPosition(fileContent, line, offset);
+    const svc = buildService(filePath, fileContent, projectPath);
+    return { svc, absPath, position, fileContent };
 }
 // --- Completions ---
 server.registerTool("get_completions", {
     description: "Get completion suggestions (completion list) at the given position",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getCompletionsAtPosition(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
+    if (!result.ok)
+        return toolError(result.error);
     const list = result.data?.entries?.map((e) => ({
         name: e.name,
         kind: e.kind,
@@ -67,26 +63,11 @@ server.registerTool("get_definition", {
     description: "Get the definition location of the symbol at the cursor (Go to Definition)",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position, fileContent: content } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getDefinitionAtPosition(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
-    const defs = (result.data ?? []).map((d) => {
-        const base = {
-            fileName: d.fileName,
-            textSpan: d.textSpan,
-        };
-        if (d.fileName === absPath) {
-            const { line: l, offset: o } = positionToLineOffset(fileContent, d.textSpan.start);
-            base.line = l;
-            base.offset = o;
-        }
-        return base;
-    });
+    if (!result.ok)
+        return toolError(result.error);
+    const defs = (result.data ?? []).map((d) => toDefinitionOrRefEntry(d.fileName, d.textSpan, absPath, content));
     return {
         content: [{ type: "text", text: JSON.stringify(defs, null, 2) }],
     };
@@ -96,14 +77,10 @@ server.registerTool("get_type_definition", {
     description: "Get the definition location of the type at the cursor",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getTypeDefinitionAtPosition(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
+    if (!result.ok)
+        return toolError(result.error);
     return {
         content: [{ type: "text", text: JSON.stringify(result.data ?? [], null, 2) }],
     };
@@ -113,14 +90,10 @@ server.registerTool("get_quick_info", {
     description: "Get type and documentation at the cursor (hover)",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getQuickInfoAtPosition(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
+    if (!result.ok)
+        return toolError(result.error);
     const info = result.data;
     if (!info) {
         return { content: [{ type: "text", text: "No quick info at this position." }] };
@@ -135,14 +108,10 @@ server.registerTool("get_signature_help", {
     description: "Get signature help (parameter hints) at a function call",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getSignatureHelpItems(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
+    if (!result.ok)
+        return toolError(result.error);
     const items = result.data;
     if (!items?.items?.length) {
         return { content: [{ type: "text", text: "No signature help at this position." }] };
@@ -164,26 +133,11 @@ server.registerTool("get_references", {
     description: "Get all reference locations of the symbol at the cursor (Find References)",
     inputSchema: fileInputSchema,
 }, async ({ filePath, fileContent, line, offset, projectPath }) => {
-    const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
-    const position = lineOffsetToPosition(fileContent, line, offset);
+    const { svc, absPath, position, fileContent: content } = resolveRequest(filePath, fileContent, line, offset, projectPath);
     const result = svc.getReferencesAtPosition(absPath, position);
-    if (!result.ok) {
-        return { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
-    }
-    const refs = (result.data ?? []).map((ref) => {
-        const base = {
-            fileName: ref.fileName,
-            textSpan: ref.textSpan,
-        };
-        if (ref.fileName === absPath) {
-            const { line: l, offset: o } = positionToLineOffset(fileContent, ref.textSpan.start);
-            base.line = l;
-            base.offset = o;
-        }
-        return base;
-    });
+    if (!result.ok)
+        return toolError(result.error);
+    const refs = (result.data ?? []).map((ref) => toDefinitionOrRefEntry(ref.fileName, ref.textSpan, absPath, content));
     return {
         content: [{ type: "text", text: JSON.stringify(refs, null, 2) }],
     };
@@ -197,21 +151,12 @@ server.registerTool("get_diagnostics", {
         projectPath: z.string().optional().describe("Project root directory"),
     },
 }, async ({ filePath, fileContent, projectPath }) => {
+    const { absPath } = resolveRootAndPath(filePath, projectPath);
     const svc = buildService(filePath, fileContent, projectPath);
-    const root = projectPath ?? path.dirname(path.resolve(filePath));
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
     const syn = svc.getSyntacticDiagnostics(absPath);
     const sem = svc.getSemanticDiagnostics(absPath);
     if (!syn.ok || !sem.ok) {
-        return {
-            content: [
-                {
-                    type: "text",
-                    text: `Errors: ${syn.ok ? "" : syn.error} ${sem.ok ? "" : sem.error}`,
-                },
-            ],
-            isError: true,
-        };
+        return toolError([syn.ok ? "" : syn.error, sem.ok ? "" : sem.error].filter(Boolean).join(" "));
     }
     const all = [...syn.data, ...sem.data];
     const lines = all.map(formatDiagnostic);

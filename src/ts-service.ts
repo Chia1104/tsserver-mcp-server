@@ -1,12 +1,19 @@
 import ts from "typescript";
+import path from "node:path";
+import fs from "node:fs";
 
 export interface TsServiceHostOptions {
   /** Project root (used for resolving tsconfig, node_modules) */
   projectPath: string;
-  /** File path -> file content (in-memory; does not have to be read from disk) */
+  /** File path -> file content (in-memory; overrides disk when present) */
   files: Map<string, string>;
   /** Optional compilerOptions; uses defaults if not provided */
   compilerOptions?: ts.CompilerOptions;
+  /**
+   * When true (default), host will read files from disk when not in `files` map,
+   * so node_modules and other project files are resolved. Set false for pure in-memory mode.
+   */
+  allowProjectFiles?: boolean;
 }
 
 function getTypescriptLibPath(): string {
@@ -17,10 +24,17 @@ function getTypescriptLibPath(): string {
     return libPath;
   } catch {
     const { createRequire } = require("module") as typeof import("module");
-    const path = require("path") as typeof import("path");
     const resolved = createRequire(import.meta.url).resolve("typescript");
     return path.join(path.dirname(resolved), "lib");
   }
+}
+
+function isLibPath(fileName: string, libPath: string): boolean {
+  return fileName.startsWith(libPath) || fileName.includes("/lib.") || /^lib\.[\w.]+\.d\.ts$/.test(path.basename(fileName));
+}
+
+function resolveLibPath(fileName: string, libPath: string): string {
+  return fileName.startsWith(libPath) ? fileName : path.join(libPath, path.basename(fileName));
 }
 
 /**
@@ -29,8 +43,18 @@ function getTypescriptLibPath(): string {
 export function createLanguageServiceHost(
   options: TsServiceHostOptions
 ): ts.LanguageServiceHost {
-  const { projectPath, files, compilerOptions = {} } = options;
+  const { projectPath, files, compilerOptions = {}, allowProjectFiles = true } = options;
   const libPath = getTypescriptLibPath();
+
+  function readFromDisk(filePath: string): string | undefined {
+    try {
+      const full = path.isAbsolute(filePath) ? filePath : path.join(projectPath, filePath);
+      if (!fs.existsSync(full)) return undefined;
+      return fs.readFileSync(full, "utf-8");
+    } catch {
+      return undefined;
+    }
+  }
 
   return {
     getCompilationSettings(): ts.CompilerOptions {
@@ -49,15 +73,17 @@ export function createLanguageServiceHost(
     getScriptSnapshot(fileName: string): ts.IScriptSnapshot | undefined {
       const content = files.get(fileName);
       if (content !== undefined) return ts.ScriptSnapshot.fromString(content);
-      // Try to read lib files (e.g. lib.d.ts)
-      if (fileName.startsWith(libPath) || fileName.includes("/lib.")) {
+      if (isLibPath(fileName, libPath)) {
         try {
-          const fs = require("fs") as { readFileSync: (p: string, enc: string) => string };
-          const text = fs.readFileSync(fileName, "utf-8");
+          const text = fs.readFileSync(resolveLibPath(fileName, libPath), "utf-8");
           return ts.ScriptSnapshot.fromString(text);
         } catch {
           return undefined;
         }
+      }
+      if (allowProjectFiles) {
+        const text = readFromDisk(fileName);
+        if (text !== undefined) return ts.ScriptSnapshot.fromString(text);
       }
       return undefined;
     },
@@ -67,66 +93,37 @@ export function createLanguageServiceHost(
     getDefaultLibFileName(options: ts.CompilerOptions): string {
       return ts.getDefaultLibFilePath(options);
     },
-    readFile(path: string, encoding?: string): string | undefined {
-      const c = files.get(path);
+    readFile(filePath: string, encoding?: string): string | undefined {
+      const c = files.get(filePath);
       if (c !== undefined) return c;
-      const pathMod = require("path") as typeof import("path");
-      const fullPath = path.startsWith(libPath)
-        ? path
-        : /^lib\.[\w.]+\.d\.ts$/.test(pathMod.basename(path))
-          ? pathMod.join(libPath, pathMod.basename(path))
-          : path;
-      if (fullPath.startsWith(libPath)) {
+      if (isLibPath(filePath, libPath)) {
         try {
-          const fs = require("fs") as { readFileSync: (p: string, enc?: string) => string };
-          return fs.readFileSync(fullPath, encoding ?? "utf-8");
+          return fs.readFileSync(resolveLibPath(filePath, libPath), (encoding ?? "utf-8") as BufferEncoding);
         } catch {
           return undefined;
         }
       }
+      if (allowProjectFiles) {
+        const text = readFromDisk(filePath);
+        if (text !== undefined) return text;
+      }
       return undefined;
     },
-    fileExists(path: string): boolean {
-      if (files.has(path)) return true;
-      try {
-        const fs = require("fs");
-        return fs.existsSync(path);
-      } catch {
-        return false;
+    fileExists(filePath: string): boolean {
+      if (files.has(filePath)) return true;
+      if (isLibPath(filePath, libPath)) {
+        return fs.existsSync(resolveLibPath(filePath, libPath));
       }
+      if (allowProjectFiles) {
+        const full = path.isAbsolute(filePath) ? filePath : path.join(projectPath, filePath);
+        return fs.existsSync(full);
+      }
+      return false;
     },
   };
 }
 
-/** Convert 1-based line and 1-based offset to 0-based position */
-export function lineOffsetToPosition(
-  content: string,
-  line: number,
-  offset: number
-): number {
-  const lines = content.split(/\r?\n/);
-  let pos = 0;
-  for (let i = 0; i < line - 1 && i < lines.length; i++) pos += lines[i]!.length + 1;
-  return Math.min(pos + (offset - 1), content.length);
-}
-
-/** Convert 0-based position to 1-based line and 1-based offset */
-export function positionToLineOffset(
-  content: string,
-  position: number
-): { line: number; offset: number } {
-  const lines = content.split(/\r?\n/);
-  let pos = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const lineLen = lines[i]!.length + 1;
-    if (position < pos + lineLen) {
-      return { line: i + 1, offset: position - pos + 1 };
-    }
-    pos += lineLen;
-  }
-  const last = lines.length;
-  return { line: last, offset: (lines[last - 1]?.length ?? 0) + 1 };
-}
+export { lineOffsetToPosition, positionToLineOffset } from "./utils.js";
 
 export type TsServiceResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
