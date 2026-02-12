@@ -1,5 +1,7 @@
 # tsserver-mcp-server
 
+> ⚠️ Early development: this project is in an early stage and currently supports **only a single TypeScript project** at a time.
+
 An MCP (Model Context Protocol) server built on the TypeScript Language Service. It exposes tools for completions, go-to-definition, type info, diagnostics, and more for use by AI or IDE clients.
 
 ## Install dependencies
